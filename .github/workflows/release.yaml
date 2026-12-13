@@ -74,10 +74,27 @@ jobs:
           if-no-files-found: error
 
       - name: Upload it as an artifact
+        if: github.ref != 'refs/heads/subtitle-diagnostics'
         uses: actions/upload-artifact@v7
         with:
           name: tizen-youtube-widget
           path: ${{ steps.widget.outputs.path }}
+          if-no-files-found: error
+
+      - name: Upload Tizen 5.5 widget
+        if: github.ref == 'refs/heads/subtitle-diagnostics'
+        uses: actions/upload-artifact@v7
+        with:
+          path: release/*-tizen-5.5.wgt
+          archive: false
+          if-no-files-found: error
+
+      - name: Upload Tizen 5.0 widget
+        if: github.ref == 'refs/heads/subtitle-diagnostics'
+        uses: actions/upload-artifact@v7
+        with:
+          path: release/*-tizen-5.0.wgt
+          archive: false
           if-no-files-found: error
 
   runtimes:
