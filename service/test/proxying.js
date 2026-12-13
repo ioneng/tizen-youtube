@@ -16,6 +16,7 @@ const http = require('http');
 const proxy = require('../lib/proxy.js');
 const knobs = require('../lib/knobs.js');
 const containerAgent = require('../lib/containerAgent.js');
+const postmortem = require('../lib/postmortem.js');
 
 const COBALT_UA = 'Mozilla/5.0 (LINUX; Tizen/10.0/2026.10.1040000) Cobalt/25.lts.20.1034877-gold '
     + '(unlike Gecko) v8/8.8 gles Evergreen/5.20.2 Starboard/16';
@@ -58,6 +59,15 @@ const upstream = http.createServer((req, res) => {
     if (req.url === '/bin') {
         res.writeHead(200, { 'content-type': 'video/mp4' });
         return res.end(Buffer.from([1, 2, 3, 4, 5]));
+    }
+
+    if (req.url.indexOf('/api/timedtext?') === 0) {
+        if (req.url.indexOf('tlang=zh-Hans') !== -1) {
+            res.writeHead(429, { 'content-type': 'text/plain' });
+            return res.end();
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        return res.end('{"events":[]}');
     }
 
     if (req.url === '/moved') {
@@ -137,6 +147,26 @@ upstream.listen(0, '127.0.0.1', () => {
                     res.status === 200 && res.body.equals(Buffer.from([1, 2, 3, 4, 5])),
                     res.body.toString('hex'));
 
+                return bypass('/api/timedtext?lang=en&pot=private-caption-token');
+            })
+            .then((res) => {
+                check('original captions pass through unchanged',
+                    res.status === 200 && res.body.toString() === '{"events":[]}', res.body.toString());
+                return bypass('/api/timedtext?lang=en&tlang=zh-Hans&sig=private-caption-signature');
+            })
+            .then((res) => {
+                const logs = postmortem.since(0).lines.filter((line) => line.what === 'captions');
+                const original = logs[logs.length - 2]?.text || '';
+                const translated = logs[logs.length - 1]?.text || '';
+                check('caption logging records the original response',
+                    original.includes('source=en target=- attestation=present upstream=200 proxy=200')
+                    && original.includes('type=application/json bytes=13 finished'), original);
+                check('caption logging records a failed translation',
+                    res.status === 429 && res.body.length === 0
+                    && translated.includes('source=en target=zh-Hans attestation=absent upstream=429 proxy=429')
+                    && translated.includes('type=text/plain bytes=0 finished'), translated);
+                check('caption logs exclude token values and subtitle text',
+                    !/private-caption-|events/.test(original + translated), original + translated);
                 return bypass('/moved');
             })
             .then((res) => {

@@ -1,6 +1,7 @@
 'use strict';
 
 const express = require('express');
+const URL = require('url');
 
 const { USER_SCRIPT, read } = require('./shipped.js');
 const dev = require('../dev/index.js');
@@ -36,6 +37,39 @@ const state = { traced: 0, refused: [] };
 
 // Readable.destroy arrived in node 8.
 const release = (stream) => (typeof stream.destroy === 'function' ? stream.destroy() : stream.unpipe().resume());
+
+// Log only caption request metadata. Never record the URL, token values or subtitle text.
+const captionTrace = (req, res, route) => {
+    const parsed = URL.parse(route.url, true);
+    if (!/\/(?:api\/)?timedtext\/?$/.test(parsed.pathname || '')) return null;
+
+    const query = parsed.query;
+    const language = (value) => typeof value === 'string' && /^[a-zA-Z0-9-]{1,24}$/.test(value)
+        ? value : '-';
+    const source = language(query.lang);
+    const target = language(query.tlang);
+    const attestation = Object.prototype.hasOwnProperty.call(query, 'pot') ? 'present' : 'absent';
+    const trace = { status: '-', type: '-', bytes: 0, logged: false };
+
+    const finish = (outcome) => {
+        if (trace.logged) return;
+        trace.logged = true;
+        postmortem.note('captions', `${req.method} source=${source} target=${target} `
+            + `attestation=${attestation} upstream=${trace.status} proxy=${res.statusCode} `
+            + `type=${trace.type} bytes=${trace.bytes} ${outcome}`);
+    };
+    res.once('finish', () => finish('finished'));
+    res.once('close', () => finish('closed'));
+
+    return {
+        response: (response) => {
+            trace.status = response.status;
+            const type = (response.headers.get('content-type') || '').split(';')[0].trim();
+            trace.type = /^[a-zA-Z0-9.+_-]+\/[a-zA-Z0-9.+_-]+$/.test(type) ? type : '-';
+        },
+        bytes: (count) => { trace.bytes += count; }
+    };
+};
 
 // A wildcard is refused for a request that carries cookies.
 const allowOrigin = (req, res) => {
@@ -165,6 +199,7 @@ const attachFallback = (app) => {
             return res.redirect(302, withHiddenWatermark(req.url));
         }
 
+        const captions = captionTrace(req, res, route);
         const headers = headersFor(req, route);
 
         // An unhandled 'error' on the response socket is an uncaught exception, and the postmortem
@@ -184,6 +219,7 @@ const attachFallback = (app) => {
             .then((response) => {
                 if (route.isBypass) dev.journal.service('answered', `${response.status} ${route.url.slice(0, 110)}`);
 
+                if (captions) captions.response(response);
                 const contentType = response.headers.get('content-type') || '';
                 const textual = TEXTUAL.some((type) => contentType.indexOf(type) !== -1);
 
@@ -204,10 +240,15 @@ const attachFallback = (app) => {
                     });
                     protection.watch(route.url, response.body);
 
+                    if (captions) response.body.on('data', (chunk) => captions.bytes(chunk.length));
                     return response.body.pipe(res);
                 }
 
                 return readText(response, route.url, req, headers).then(({ response: source, text }) => {
+                    if (captions) {
+                        captions.response(source);
+                        captions.bytes(Buffer.byteLength(text, 'utf8'));
+                    }
                     if (cobalt && route.url.indexOf(UPDATE_CHECK) === 0) cobalt.heardOffer(text);
 
                     res.status(source.status);
