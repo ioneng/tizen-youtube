@@ -39,7 +39,7 @@ const state = { traced: 0, refused: [] };
 const release = (stream) => (typeof stream.destroy === 'function' ? stream.destroy() : stream.unpipe().resume());
 
 // Log only caption request metadata. Never record the URL, token values or subtitle text.
-const captionTrace = (req, res, route) => {
+const captionTrace = (req, res, route, headers) => {
     const parsed = URL.parse(route.url, true);
     if (!/\/(?:api\/)?timedtext\/?$/.test(parsed.pathname || '')) return null;
 
@@ -49,14 +49,31 @@ const captionTrace = (req, res, route) => {
     const source = language(query.lang);
     const target = language(query.tlang);
     const attestation = Object.prototype.hasOwnProperty.call(query, 'pot') ? 'present' : 'absent';
-    const trace = { status: '-', type: '-', bytes: 0, logged: false };
+    const yesNo = (value) => value ? 'yes' : 'no';
+    const format = ['json3', 'srv1', 'srv2', 'srv3', 'vtt', 'ttml'].indexOf(query.fmt) !== -1
+        ? query.fmt : 'other';
+    const client = ['TVHTML5', 'TVHTML5_SIMPLY_EMBEDDED_PLAYER', 'WEB', 'MWEB', 'ANDROID', 'IOS'].indexOf(query.c) !== -1
+        ? query.c : 'other';
+    const cookieNames = String(headers.cookie || '').split(';').map((entry) => entry.trim().split('=')[0]);
+    const session = ['SID', 'SAPISID', '__Secure-1PAPISID', '__Secure-3PAPISID', '__Secure-1PSID', '__Secure-3PSID']
+        .some((name) => cookieNames.indexOf(name) !== -1);
+    const visitor = ['VISITOR_INFO1_LIVE', 'VISITOR_PRIVACY_METADATA'].some((name) => cookieNames.indexOf(name) !== -1)
+        || !!headers['x-goog-visitor-id'];
+    const metadata = `format=${format} client=${client} `
+        + `potContext=${yesNo(Object.prototype.hasOwnProperty.call(query, 'potc'))} `
+        + `hasCookies=${yesNo(headers.cookie)} sessionCookie=${yesNo(session)} `
+        + `authHeader=${yesNo(headers.authorization)} visitorContext=${yesNo(visitor)} `
+        + `youtubeOrigin=${yesNo(headers.origin === YOUTUBE_ORIGIN)} `
+        + `hasReferer=${yesNo(headers.referer)}`;
+    const trace = { status: '-', type: '-', bytes: 0, logged: false, retry: 'no', errorPage: '-' };
 
     const finish = (outcome) => {
         if (trace.logged) return;
         trace.logged = true;
         postmortem.note('captions', `${req.method} source=${source} target=${target} `
             + `attestation=${attestation} upstream=${trace.status} proxy=${res.statusCode} `
-            + `type=${trace.type} bytes=${trace.bytes} ${outcome}`);
+            + `type=${trace.type} bytes=${trace.bytes} ${outcome} ${metadata} `
+            + `retryAfter=${trace.retry} errorPage=${trace.errorPage}`);
     };
     res.once('finish', () => finish('finished'));
     res.once('close', () => finish('closed'));
@@ -66,6 +83,12 @@ const captionTrace = (req, res, route) => {
             trace.status = response.status;
             const type = (response.headers.get('content-type') || '').split(';')[0].trim();
             trace.type = /^[a-zA-Z0-9.+_-]+\/[a-zA-Z0-9.+_-]+$/.test(type) ? type : '-';
+            trace.retry = yesNo(response.headers.get('retry-after'));
+        },
+        errorBody: (text) => {
+            if (trace.status !== 429 || trace.type !== 'text/html') return;
+            trace.errorPage = /unusual traffic|recaptcha|captcha/i.test(text) ? 'challenge'
+                : /too many requests|rate.limit/i.test(text) ? 'rate-limit' : 'other-html';
         },
         bytes: (count) => { trace.bytes += count; }
     };
@@ -199,8 +222,8 @@ const attachFallback = (app) => {
             return res.redirect(302, withHiddenWatermark(req.url));
         }
 
-        const captions = captionTrace(req, res, route);
         const headers = headersFor(req, route);
+        const captions = captionTrace(req, res, route, headers);
 
         // An unhandled 'error' on the response socket is an uncaught exception, and the postmortem
         // handler answers those by exiting.
@@ -248,6 +271,7 @@ const attachFallback = (app) => {
                     if (captions) {
                         captions.response(source);
                         captions.bytes(Buffer.byteLength(text, 'utf8'));
+                        captions.errorBody(text);
                     }
                     if (cobalt && route.url.indexOf(UPDATE_CHECK) === 0) cobalt.heardOffer(text);
 

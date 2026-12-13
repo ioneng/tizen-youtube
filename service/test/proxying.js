@@ -147,7 +147,12 @@ upstream.listen(0, '127.0.0.1', () => {
                     res.status === 200 && res.body.equals(Buffer.from([1, 2, 3, 4, 5])),
                     res.body.toString('hex'));
 
-                return bypass('/api/timedtext?lang=en&pot=private-caption-token');
+                return ask(`/cors-bypass/${target}/api/timedtext?lang=en&pot=private-caption-token&potc=1&fmt=json3&c=TVHTML5`, {
+                    headers: {
+                        cookie: 'SAPISID=private-session-value; VISITOR_INFO1_LIVE=private-visitor-value',
+                        authorization: 'Bearer private-auth-value'
+                    }
+                });
             })
             .then((res) => {
                 check('original captions pass through unchanged',
@@ -165,8 +170,13 @@ upstream.listen(0, '127.0.0.1', () => {
                     res.status === 429 && res.body.length === 0
                     && translated.includes('source=en target=zh-Hans attestation=absent upstream=429 proxy=429')
                     && translated.includes('type=text/plain bytes=0 finished'), translated);
+                check('caption logging records authentication presence without values',
+                    original.includes('format=json3 client=TVHTML5 potContext=yes')
+                    && original.includes('hasCookies=yes sessionCookie=yes authHeader=yes visitorContext=yes')
+                    && translated.includes('hasCookies=no sessionCookie=no authHeader=no visitorContext=no'),
+                    original + translated);
                 check('caption logs exclude token values and subtitle text',
-                    !/private-caption-|events/.test(original + translated), original + translated);
+                    !/private-|events/.test(original + translated), original + translated);
                 return bypass('/moved');
             })
             .then((res) => {
